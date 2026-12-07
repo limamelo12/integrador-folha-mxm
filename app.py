@@ -675,12 +675,12 @@ def render_home_page():
             st.rerun()
 
     with col5:
-        # Card 5: Ativo Imobilizado & Depreciação - Em Desenvolvimento
+        # Card 5: Ativo Imobilizado & Depreciação
         st.markdown("""
         <div class="custom-card" style='border-left: 4px solid #cbd5e1; min-height: 310px;'>
             <div style='display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 12px;'>
                 <div style='font-size: 1.6rem;'>🏭</div>
-                <span class='badge-soon'>🟡 Em Desenvolvimento</span>
+                <span class='badge-soon'>🟢 Operacional</span>
             </div>
             <h4 style='margin-bottom: 6px; font-size: 1.2rem; color: #0b0b0b;'>Ativo Imobilizado & Depreciação</h4>
             <p style='color: #475569; font-size: 0.88rem; line-height: 1.45; min-height: 65px;'>
