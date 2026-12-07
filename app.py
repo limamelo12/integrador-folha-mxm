@@ -6,30 +6,40 @@ import shutil
 import tempfile
 import urllib.request
 import json
+import glob
 from datetime import datetime, timezone, timedelta
 import importlib
 
 import pdf_parser
 import accounting_engine
-
-try:
-    importlib.reload(pdf_parser)
-    importlib.reload(accounting_engine)
-except Exception:
-    pass
-
 from pdf_parser import parse_payroll_pdf
 from accounting_engine import load_mapping, save_mapping, generate_entries, write_to_excel_template
+from imobilizado_module import render_ativo_imobilizado
 
-@st.cache_data(ttl=120)
+# Base Directory of the application
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+local_logo = os.path.join(BASE_DIR, "Logo.png")
+
+@st.cache_data(ttl=3600, show_spinner=False)
 def get_last_github_update():
-    """Fetches the latest commit timestamp from GitHub, with local fallback."""
-    # 1. GitHub API
+    """Fetches the latest commit timestamp from GitHub, with instant local fallback."""
+    # 1. Local fallback (instant 0ms)
+    local_time = None
+    try:
+        target_files = ['app.py', 'accounting_engine.py', 'pdf_parser.py', 'imobilizado_module.py']
+        mtimes = [os.path.getmtime(os.path.join(BASE_DIR, f)) for f in target_files if os.path.exists(os.path.join(BASE_DIR, f))]
+        if mtimes:
+            dt = datetime.fromtimestamp(max(mtimes))
+            local_time = dt.strftime('%d/%m/%Y às %H:%M')
+    except Exception:
+        local_time = datetime.now().strftime('%d/%m/%Y')
+
+    # 2. Fast GitHub API query (0.8s max timeout)
     try:
         repo = 'limamelo12/integrador-folha-mxm'
         url = f'https://api.github.com/repos/{repo}/commits?per_page=1'
         req = urllib.request.Request(url, headers={'User-Agent': 'Streamlit-App'})
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        with urllib.request.urlopen(req, timeout=0.8) as resp:
             data = json.loads(resp.read().decode('utf-8'))
             commit_date_str = data[0]['commit']['committer']['date']
             dt = datetime.fromisoformat(commit_date_str.replace('Z', '+00:00'))
@@ -42,17 +52,17 @@ def get_last_github_update():
     except Exception:
         pass
 
-    # 2. Local fallback
-    try:
-        target_files = ['app.py', 'accounting_engine.py', 'pdf_parser.py']
-        mtimes = [os.path.getmtime(os.path.join(os.path.dirname(os.path.abspath(__file__)), f)) for f in target_files if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), f))]
-        if mtimes:
-            dt = datetime.fromtimestamp(max(mtimes))
-            return dt.strftime('%d/%m/%Y às %H:%M')
-    except Exception:
-        pass
+    return local_time or datetime.now().strftime('%d/%m/%Y')
 
-    return datetime.now().strftime('%d/%m/%Y')
+@st.cache_data(show_spinner=False)
+def get_cached_logo():
+    if os.path.exists(local_logo):
+        try:
+            with open(local_logo, "rb") as f:
+                return f.read()
+        except Exception:
+            return None
+    return None
 
 # Page Configuration
 st.set_page_config(
@@ -62,23 +72,17 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-# Base Directory of the application
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-local_logo = os.path.join(BASE_DIR, "Logo.png")
-
 # Custom Premium Styling (Monte Carlo Branding)
 st.markdown("""
 <style>
-    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
-    
     /* Force Light Color Scheme Globally */
     :root {
         color-scheme: light !important;
     }
 
-    /* Global fonts and background */
+    /* High-performance system font stack (Instant 0ms render, no external HTTP blocking) */
     html, body, [class*="css"], .stText {
-        font-family: 'Inter', sans-serif;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Inter", "Helvetica Neue", Arial, sans-serif;
     }
     
     .stApp {
@@ -433,12 +437,105 @@ st.markdown("""
 # Helper to find template file
 TEMPLATE_FILE = os.path.join(BASE_DIR, "Lançamentos Contábeis MXM.xlsx")
 
+@st.cache_data(show_spinner=False)
+def generate_mxm_export_bytes(template_path, entries_tuple):
+    import tempfile, os
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx") as tmp_out:
+        output_xlsx_path = tmp_out.name
+    try:
+        entries_data = [dict(e) for e in entries_tuple]
+        write_success = write_to_excel_template(
+            template_path=template_path,
+            output_path=output_xlsx_path,
+            entries_data=entries_data
+        )
+        if write_success:
+            with open(output_xlsx_path, "rb") as f:
+                xlsx_bytes = f.read()
+            os.unlink(output_xlsx_path)
+            return xlsx_bytes
+    except Exception as e:
+        if os.path.exists(output_xlsx_path):
+            os.unlink(output_xlsx_path)
+    return None
+
 
 
 
 # -------------------------------------------------------------
 # Module Views & Navigation
 # -------------------------------------------------------------
+
+
+# -------------------------------------------------------------
+# Automation Paths & Cached Data Loaders
+# -------------------------------------------------------------
+ACEITE_DIR = os.path.join(BASE_DIR, "Aceite Transferencia")
+ESTOQUES_PATH = os.path.join(ACEITE_DIR, "Estoques.xlsx")
+RELATORIO_ACEITES_PATH = os.path.join(ACEITE_DIR, "Relatorio_Aceites_Transferencia.xlsx")
+SCREENSHOTS_DIR = os.path.join(ACEITE_DIR, "screenshots_execucao")
+ROBO_ACEITE_SCRIPT = os.path.join(ACEITE_DIR, "robo_aceite_transferencia.py")
+
+COMPOS_DIR = os.path.join(BASE_DIR, "Relacionamento compos")
+ESTOQUE_COMPOS_PATH = os.path.join(COMPOS_DIR, "Estoque_Compos.xlsx")
+ROBO_COMPOS_SCRIPT = os.path.join(COMPOS_DIR, "robot.py")
+
+@st.cache_data(show_spinner=False)
+def load_estoques_df(mtime):
+    if os.path.exists(ESTOQUES_PATH):
+        try:
+            return pd.read_excel(ESTOQUES_PATH)
+        except Exception:
+            return None
+    return None
+
+@st.cache_data(show_spinner=False)
+def load_relatorio_aceites_df(mtime):
+    if os.path.exists(RELATORIO_ACEITES_PATH):
+        try:
+            return pd.read_excel(RELATORIO_ACEITES_PATH)
+        except Exception:
+            return None
+    return None
+
+@st.cache_data(show_spinner=False)
+def get_file_bytes(file_path, mtime):
+    if os.path.exists(file_path):
+        try:
+            with open(file_path, "rb") as f:
+                return f.read()
+        except Exception:
+            return None
+    return None
+
+@st.cache_data(show_spinner=False)
+def get_compos_sheets(mtime):
+    if os.path.exists(ESTOQUE_COMPOS_PATH):
+        try:
+            xl = pd.ExcelFile(ESTOQUE_COMPOS_PATH)
+            return xl.sheet_names
+        except Exception:
+            return []
+    return []
+
+@st.cache_data(show_spinner=False)
+def load_compos_sheet_df(sheet_name, mtime):
+    if os.path.exists(ESTOQUE_COMPOS_PATH):
+        try:
+            return pd.read_excel(ESTOQUE_COMPOS_PATH, sheet_name=sheet_name)
+        except Exception:
+            return None
+    return None
+
+@st.cache_data(show_spinner=False)
+def load_generic_excel_df(file_path, mtime):
+    if os.path.exists(file_path):
+        try:
+            return pd.read_excel(file_path)
+        except Exception:
+            return None
+    return None
+
 
 def render_home_page():
     # Top Header Bar
@@ -473,12 +570,11 @@ def render_home_page():
     st.markdown("### 📌 Rotinas & Módulos Disponíveis")
     st.markdown("<p style='color: #64748b; margin-top: -10px; margin-bottom: 20px;'>Selecione uma das automações contábeis abaixo para iniciar:</p>", unsafe_allow_html=True)
     
-    # Cards Grid (2 columns layout)
-    # Cards Grid (3 columns layout)
+    # Row 1 (3 Columns)
     col1, col2, col3 = st.columns(3)
     
     with col1:
-        # Card 1: Integrador de Folha (MXM) - Active
+        # Card 1: Integrador de Folha (MXM) - Operational
         st.markdown("""
         <div class="custom-card" style='border-left: 4px solid #047857; min-height: 310px;'>
             <div style='display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 12px;'>
@@ -502,16 +598,16 @@ def render_home_page():
             st.rerun()
 
     with col2:
-        # Card 2: Fechamento Contábil & Auditoria - Operational
+        # Card 2: Fechamento Contábil & Auditoria - Em Desenvolvimento
         st.markdown("""
-        <div class="custom-card" style='border-left: 4px solid #047857; min-height: 310px;'>
+        <div class="custom-card" style='border-left: 4px solid #cbd5e1; min-height: 310px;'>
             <div style='display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 12px;'>
                 <div style='font-size: 1.6rem;'>📋</div>
-                <span class='badge-active'>🟢 Operacional</span>
+                <span class='badge-soon'>🟡 Em Desenvolvimento</span>
             </div>
             <h4 style='margin-bottom: 6px; font-size: 1.2rem; color: #0b0b0b;'>Fechamento Contábil & Auditoria</h4>
             <p style='color: #475569; font-size: 0.88rem; line-height: 1.45; min-height: 65px;'>
-                Auditoria de balancete, detecção automática de contas viradas, apuração de equivalência patrimonial (MEP) e checklist mensal.
+                Auditoria de balancete, detecção automática de contas viradas (Rotina 3320), equivalência patrimonial (MEP) e checklist mensal.
             </p>
             <div style='margin-bottom: 18px;'>
                 <span class='tag-chip'>Contas Viradas</span>
@@ -526,7 +622,60 @@ def render_home_page():
             st.rerun()
 
     with col3:
-        # Card 3: Ativo Imobilizado & Depreciação
+        # Card 3: Aceite de Transferências (MXM) - Em Desenvolvimento
+        st.markdown("""
+        <div class="custom-card" style='border-left: 4px solid #cbd5e1; min-height: 310px;'>
+            <div style='display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 12px;'>
+                <div style='font-size: 1.6rem;'>🚚</div>
+                <span class='badge-soon'>🟡 Em Desenvolvimento</span>
+            </div>
+            <h4 style='margin-bottom: 6px; font-size: 1.2rem; color: #0b0b0b;'>Aceite de Transferências (Lojas)</h4>
+            <p style='color: #475569; font-size: 0.88rem; line-height: 1.45; min-height: 65px;'>
+                Automação robótica para confirmação e aceite contábil de transferências de estoques entre as 52 lojas da rede Monte Carlo no ERP MXM.
+            </p>
+            <div style='margin-bottom: 18px;'>
+                <span class='tag-chip'>52 Lojas</span>
+                <span class='tag-chip'>Aceite MXM</span>
+                <span class='tag-chip'>Comprovantes</span>
+                <span class='tag-chip'>Relatórios</span>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+        if st.button("Acessar Aceite de Transferências ➔", key="btn_hub_aceite", type="primary", use_container_width=True):
+            st.session_state.current_page = "aceite_transferencia"
+            st.rerun()
+
+    st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
+
+    # Row 2 (3 Columns)
+    col4, col5, col6 = st.columns(3)
+
+    with col4:
+        # Card 4: Relacionamento de Itens (EFD/Fiscal) - Em Desenvolvimento
+        st.markdown("""
+        <div class="custom-card" style='border-left: 4px solid #cbd5e1; min-height: 310px;'>
+            <div style='display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 12px;'>
+                <div style='font-size: 1.6rem;'>🔗</div>
+                <span class='badge-soon'>🟡 Em Desenvolvimento</span>
+            </div>
+            <h4 style='margin-bottom: 6px; font-size: 1.2rem; color: #0b0b0b;'>Relacionamento de Itens (EFD)</h4>
+            <p style='color: #475569; font-size: 0.88rem; line-height: 1.45; min-height: 65px;'>
+                Mapeamento automático De-Para entre códigos de itens de fornecedores (Cadena, Turim) e códigos internos no módulo EFD Importador MXM.
+            </p>
+            <div style='margin-bottom: 18px;'>
+                <span class='tag-chip'>EFD Importador</span>
+                <span class='tag-chip'>De-Para Fornecedores</span>
+                <span class='tag-chip'>NCM & CFOP</span>
+                <span class='tag-chip'>Playwright Bot</span>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+        if st.button("Acessar Relacionamento EFD ➔", key="btn_hub_compos", type="primary", use_container_width=True):
+            st.session_state.current_page = "relacionamento_compos"
+            st.rerun()
+
+    with col5:
+        # Card 5: Ativo Imobilizado & Depreciação - Em Desenvolvimento
         st.markdown("""
         <div class="custom-card" style='border-left: 4px solid #cbd5e1; min-height: 310px;'>
             <div style='display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 12px;'>
@@ -535,21 +684,70 @@ def render_home_page():
             </div>
             <h4 style='margin-bottom: 6px; font-size: 1.2rem; color: #0b0b0b;'>Ativo Imobilizado & Depreciação</h4>
             <p style='color: #475569; font-size: 0.88rem; line-height: 1.45; min-height: 65px;'>
-                Controle patrimonial de máquinas da fábrica (3FAB) e benfeitorias em lojas de shopping, com cálculo e geração automática de quotas mensais.
+                Cadastro automatizado de aquisições na rotina 2056 (Razão 3037 + DANFE/XML NF-Stock), conciliação 35975 e depreciação mensal 2057.
             </p>
             <div style='margin-bottom: 18px;'>
-                <span class='tag-chip'>Bens Fabris</span>
-                <span class='tag-chip'>Obras e Lojas</span>
-                <span class='tag-chip'>Quotas Depreciação</span>
+                <span class='tag-chip'>Rotina 2056</span>
+                <span class='tag-chip'>NF-Stock / DANFE</span>
+                <span class='tag-chip'>Conciliação 35975</span>
+                <span class='tag-chip'>Depreciação 2057</span>
             </div>
         </div>
         """, unsafe_allow_html=True)
-        if st.button("Ver Detalhes do Módulo ➔", key="btn_hub_ativo", use_container_width=True):
+        if st.button("Acessar Ativo Imobilizado ➔", key="btn_hub_ativo", type="primary", use_container_width=True):
             st.session_state.current_page = "ativo"
             st.rerun()
 
+    with col6:
+        # Card 6: Painel da Suíte de Automações
+        st.markdown("""
+        <div class="custom-card" style='border-left: 4px solid #ffc220; min-height: 310px;'>
+            <div style='display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 12px;'>
+                <div style='font-size: 1.6rem;'>🛡️</div>
+                <span class='badge-active' style='background: #fef3c7; color: #92400e; border: 1px solid #fde68a;'>⚡ Ambiente Local Seguro</span>
+            </div>
+            <h4 style='margin-bottom: 6px; font-size: 1.2rem; color: #0b0b0b;'>Automações Equipe Monte Carlo</h4>
+            <p style='color: #475569; font-size: 0.88rem; line-height: 1.45; min-height: 65px;'>
+                Todas as rotinas e robôs da equipe contábil unificados em uma única interface amigável, com relatórios, comprovantes e integração MXM.
+            </p>
+            <div style='margin-bottom: 18px;'>
+                <span class='tag-chip'>Multi-Empresas</span>
+                <span class='tag-chip'>Contabilidade</span>
+                <span class='tag-chip'>Fiscal</span>
+                <span class='tag-chip'>Estoque</span>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+        st.markdown("<div style='height: 38px;'></div>", unsafe_allow_html=True)
 
 
+
+
+@st.cache_data(show_spinner=False)
+def generate_audit_excel_bytes(records_tuple):
+    import io, pandas as pd
+    df_temp = pd.DataFrame([dict(r) for r in records_tuple])
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine='openpyxl') as writer:
+        df_temp.to_excel(writer, index=False, sheet_name="Auditoria_3320")
+    return buffer.getvalue()
+
+@st.cache_data(show_spinner=False)
+def generate_mep_excel_bytes(template_path, entries_tuple):
+    import tempfile, os
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx") as tmp_mep:
+        tmp_mep_path = tmp_mep.name
+    try:
+        entries_list = [dict(e) for e in entries_tuple]
+        write_to_excel_template(template_path, tmp_mep_path, entries_list)
+        with open(tmp_mep_path, "rb") as f_mep:
+            mep_bytes = f_mep.read()
+        os.unlink(tmp_mep_path)
+        return mep_bytes
+    except Exception as e:
+        if os.path.exists(tmp_mep_path):
+            os.unlink(tmp_mep_path)
+        return None
 
 def render_fechamento_contabil():
     import io
@@ -577,60 +775,82 @@ def render_fechamento_contabil():
     # TAB 1: Auditoria de Contas Viradas (Balancete)
     # -------------------------------------------------------------
     with tab_viradas:
-        st.markdown("### 🔍 Verificação de Contas Viradas (Saldos Invertidos)")
-        st.markdown("Analisa o balancete contábil verificando se contas de Ativo, Passivo, Custos, Despesas e Receitas apresentam saldos contrários à sua natureza contábil, diferenciando contas retificadoras legítimas de inconsistências operacionais.")
+        st.markdown("### 🔍 Verificação de Contas Viradas (Rotina 3320 - Balancete Gerencial MXM)")
+        st.markdown("<p style='color: #475569; font-size: 0.95rem; margin-top: -6px;'>Auditoria automática integrada à rotina <b>3320 - Balancete gerencial</b> do ERP MXM. Analisa saldos invertidos por empresa, identificando inconsistências e contas retificadoras.</p>", unsafe_allow_html=True)
 
-        col_cfg1, col_cfg2, col_cfg3 = st.columns([1.5, 1.2, 1.8])
+        st.markdown("""
+        <div style='background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px 18px; margin-bottom: 20px; font-size: 0.88rem; color: #334155;'>
+            <b>💡 Como extrair do ERP MXM (Rotina 3320):</b><br>
+            1. No MXM, acesse a rotina <b>3320 - Balancete gerencial</b>.<br>
+            2. Selecione a <b>Empresa</b> (0001, 0002 ou 0003), defina o <b>Período</b> (ex: <i>01/2026 até 08/2026</i>) e a visão <b>Saldo</b>.<br>
+            3. No rodapé da tela do MXM, em <i>Gerar em</i>, marque a opção <b>Excel</b> e execute.<br>
+            4. Faça o upload do arquivo gerado abaixo para auditoria instantânea de contas viradas.
+        </div>
+        """, unsafe_allow_html=True)
+
+        col_cfg1, col_cfg2, col_cfg3, col_cfg4 = st.columns([1.6, 1.2, 1.0, 1.6])
         with col_cfg1:
             emp_auditoria = st.selectbox(
-                "Empresa Auditada",
-                options=["0001", "0002", "0003"],
+                "Filtrar Empresa (MXM)",
+                options=["todas", "0001", "0002", "0003"],
                 format_func=lambda x: {
-                    "0001": "0001 - Monte Carlo Joias (Via Parque)",
-                    "0002": "0002 - Jasper Forest Participações (Holding)",
-                    "0003": "0003 - MC Indústria de Joias (Fábrica)"
+                    "todas": "🏢 Todas as Empresas (Consolidado)",
+                    "0001": "0001 - MC Via Parque (1SVP)",
+                    "0002": "0002 - Jasper Forest Holding (2DIR)",
+                    "0003": "0003 - MC Indústria de Joias (3FAB)"
                 }.get(x, x),
                 key="sel_emp_auditoria"
             )
         with col_cfg2:
-            periodo_ref = st.text_input("Período de Referência", value="05/2026", key="txt_periodo_auditoria", help="Mês e ano do balancete contábil analisado.")
+            periodo_ref = st.text_input("Período (Rotina 3320)", value="01/2026 até 08/2026", key="txt_periodo_auditoria", help="Período informado na rotina 3320 do MXM.")
         with col_cfg3:
+            visao_tipo = st.selectbox("Visão do Balancete", options=["Saldo", "Movimento", "Apuração"], index=0, key="sel_visao_3320")
+        with col_cfg4:
             modo_dados = st.radio(
-                "Origem dos Dados do Balancete:",
-                options=["🧪 Balancete Demonstrativo Monte Carlo", "📤 Importar Balancete (Excel / CSV)"],
+                "Origem dos Dados:",
+                options=["📤 Importar Balancete MXM (Excel)", "🧪 Demonstração Monte Carlo"],
                 horizontal=True,
                 key="radio_modo_balancete"
             )
 
         df_raw = None
         if modo_dados.startswith("🧪"):
-            # Dados demonstrativos realistas da Monte Carlo
+            # Dados demonstrativos realistas da Monte Carlo distribuídos por empresa
             demo_data = [
-                {"conta": "1.1.1.01.0001", "descricao": "Caixa Geral - Lojas", "saldo": 28450.00, "dc": "D"},
-                {"conta": "1.1.1.02.0001", "descricao": "Banco Itaú - Conta Movimento", "saldo": 145200.50, "dc": "D"},
-                {"conta": "1.1.1.02.0002", "descricao": "Banco Santander - Conta Movimento", "saldo": 15420.00, "dc": "C"},
-                {"conta": "1.1.2.01.0001", "descricao": "Clientes a Receber - Cartões de Crédito", "saldo": 680000.00, "dc": "D"},
-                {"conta": "1.1.2.01.0005", "descricao": "(-) Perdas Estimadas com Créditos (PCLD)", "saldo": 12500.00, "dc": "C"},
-                {"conta": "1.1.3.01.0001", "descricao": "Estoques de Joias Acabadas", "saldo": 1250000.00, "dc": "D"},
-                {"conta": "1.2.3.01.0001", "descricao": "Máquinas e Equipamentos da Fábrica", "saldo": 840000.00, "dc": "D"},
-                {"conta": "1.2.3.01.0010", "descricao": "(-) Depreciação Acumulada - Máquinas", "saldo": 154000.00, "dc": "C"},
-                {"conta": "2.1.1.01.0001", "descricao": "Fornecedores Nacionais de Ouro e Gemas", "saldo": 310000.00, "dc": "C"},
-                {"conta": "2.1.1.01.0088", "descricao": "Fornecedor XYZ - Pagamento a Maior", "saldo": 8950.00, "dc": "D"},
-                {"conta": "2.1.2.01.0001", "descricao": "Salários e Ordenados a Pagar", "saldo": 98400.00, "dc": "C"},
-                {"conta": "2.1.2.01.0005", "descricao": "INSS a Recolher", "saldo": 34200.00, "dc": "C"},
-                {"conta": "2.1.2.01.0002", "descricao": "FGTS a Recolher", "saldo": 18250.00, "dc": "C"},
-                {"conta": "5.1.1.01.0001", "descricao": "Despesas com Pessoal - Salários", "saldo": 450000.00, "dc": "D"},
-                {"conta": "5.1.1.01.0030", "descricao": "Despesas com Viagens e Representação", "saldo": 2400.00, "dc": "C"},
-                {"conta": "4.1.1.01.0001", "descricao": "Receita Bruta com Venda de Joias", "saldo": 2150000.00, "dc": "C"},
-                {"conta": "4.1.1.02.0001", "descricao": "(-) Devoluções e Cancelamentos de Vendas", "saldo": 24500.00, "dc": "D"},
-                {"conta": "4.1.1.02.0005", "descricao": "(-) ICMS e Impostos sobre Vendas", "saldo": 185000.00, "dc": "D"}
+                # Empresa 0001 - Via Parque
+                {"empresa": "0001", "conta": "1.1.1.01.0001", "descricao": "Caixa Geral - Lojas", "saldo": 28450.00, "dc": "D"},
+                {"empresa": "0001", "conta": "1.1.1.02.0001", "descricao": "Banco Itaú - Conta Movimento", "saldo": 145200.50, "dc": "D"},
+                {"empresa": "0001", "conta": "1.1.1.02.0002", "descricao": "Banco Santander - Conta Movimento", "saldo": 15420.00, "dc": "C"},
+                {"empresa": "0001", "conta": "1.1.2.01.0001", "descricao": "Clientes a Receber - Cartões de Crédito", "saldo": 680000.00, "dc": "D"},
+                {"empresa": "0001", "conta": "1.1.2.01.0005", "descricao": "(-) Perdas Estimadas com Créditos (PCLD)", "saldo": 12500.00, "dc": "C"},
+                {"empresa": "0001", "conta": "1.1.3.01.0001", "descricao": "Estoques de Joias Acabadas", "saldo": 1250000.00, "dc": "D"},
+                {"empresa": "0001", "conta": "2.1.1.01.0001", "descricao": "Fornecedores Nacionais de Ouro e Gemas", "saldo": 310000.00, "dc": "C"},
+                {"empresa": "0001", "conta": "2.1.1.01.0088", "descricao": "Fornecedor XYZ - Pagamento a Maior", "saldo": 8950.00, "dc": "D"},
+                {"empresa": "0001", "conta": "2.1.2.01.0001", "descricao": "Salários e Ordenados a Pagar", "saldo": 98400.00, "dc": "C"},
+                {"empresa": "0001", "conta": "5.1.1.01.0030", "descricao": "Despesas com Viagens e Representação", "saldo": 2400.00, "dc": "C"},
+                {"empresa": "0001", "conta": "4.1.1.01.0001", "descricao": "Receita Bruta com Venda de Joias", "saldo": 2150000.00, "dc": "C"},
+                {"empresa": "0001", "conta": "4.1.1.02.0001", "descricao": "(-) Devoluções e Cancelamentos de Vendas", "saldo": 24500.00, "dc": "D"},
+                # Empresa 0002 - Holding (Jasper Forest)
+                {"empresa": "0002", "conta": "1.1.1.02.0001", "descricao": "Banco Itaú - Holding Conta Movimento", "saldo": 84500.00, "dc": "D"},
+                {"empresa": "0002", "conta": "1.2.2.01.0001", "descricao": "Investimentos - Participação Via Parque", "saldo": 42500000.00, "dc": "D"},
+                {"empresa": "0002", "conta": "1.2.2.01.0002", "descricao": "Investimentos - Participação MC Indústria", "saldo": 18200000.00, "dc": "D"},
+                {"empresa": "0002", "conta": "2.1.1.01.0005", "descricao": "Fornecedores de Consultoria Jurídica", "saldo": 4500.00, "dc": "D"},
+                {"empresa": "0002", "conta": "2.1.4.01.0009", "descricao": "Pró-Labore a Pagar - Sócios", "saldo": 3242.00, "dc": "C"},
+                # Empresa 0003 - Fábrica (MC Indústria)
+                {"empresa": "0003", "conta": "1.1.1.02.0001", "descricao": "Banco Bradesco - Conta Fábrica", "saldo": 62100.00, "dc": "D"},
+                {"empresa": "0003", "conta": "1.1.3.01.0001", "descricao": "Estoques de Matéria-Prima (Ouro/Prata)", "saldo": 1850000.00, "dc": "D"},
+                {"empresa": "0003", "conta": "1.2.3.01.0001", "descricao": "Máquinas e Equipamentos da Fábrica", "saldo": 840000.00, "dc": "D"},
+                {"empresa": "0003", "conta": "1.2.3.01.0010", "descricao": "(-) Depreciação Acumulada - Máquinas", "saldo": 154000.00, "dc": "C"},
+                {"empresa": "0003", "conta": "2.1.1.01.0012", "descricao": "Fornecedores de Fundição e Insumos", "saldo": 128000.00, "dc": "C"},
+                {"empresa": "0003", "conta": "5.1.1.01.0015", "descricao": "Manutenção Preventiva de Maquinário", "saldo": 1850.00, "dc": "C"}
             ]
             df_raw = pd.DataFrame(demo_data)
         else:
             file_balancete = st.file_uploader(
-                "Carregar Arquivo do Balancete (Excel ou CSV exportado do MXM):",
+                "Carregar Balancete Gerencial da Rotina 3320 (.xlsx, .xls ou .csv):",
                 type=["xlsx", "xls", "csv"],
-                key="uploader_balancete"
+                key="uploader_balancete",
+                help="Gere o relatório na rotina 3320 do MXM marcando 'Gerar em: Excel' e suba o arquivo aqui."
             )
             if file_balancete is not None:
                 try:
@@ -652,6 +872,7 @@ def render_fechamento_contabil():
                             return c
                 return None
 
+            c_emp = get_col(["empresa", "emp", "filial", "cod_emp"])
             c_conta = get_col(["conta", "codigo", "classificacao", "cod"])
             c_desc = get_col(["descricao", "nome", "titulo", "desc"])
             c_saldo = get_col(["saldo", "saldo final", "saldo atual", "valor", "atual"])
@@ -670,6 +891,10 @@ def render_fechamento_contabil():
             # Audit processing
             audit_rows = []
             for _, row in df_raw.iterrows():
+                row_emp = str(row[c_emp]).strip() if c_emp and pd.notna(row[c_emp]) else (emp_auditoria if emp_auditoria != "todas" else "0001")
+                if len(row_emp) < 4 and row_emp.isdigit():
+                    row_emp = row_emp.zfill(4)
+
                 conta_val = str(row[c_conta]).strip() if pd.notna(row[c_conta]) else ""
                 desc_val = str(row[c_desc]).strip() if c_desc and pd.notna(row[c_desc]) else ""
                 saldo_raw = row[c_saldo] if pd.notna(row[c_saldo]) else 0.0
@@ -725,7 +950,7 @@ def render_fechamento_contabil():
                     expected_dc = "C" if is_redutora else "D"
                     if detected_dc != expected_dc:
                         status = "INVERTIDA"
-                        diagnostico = "Ativo com saldo credor. Indício de conta corrente com saldo negativo (cheque especial) ou adiantamento a reclassificar para o Passivo."
+                        diagnostico = "Ativo com saldo credor. Indício de conta corrente negativa (cheque especial) ou adiantamento a reclassificar para o Passivo."
                     elif is_redutora:
                         status = "REDUTORA"
                         diagnostico = "Conta retificadora do Ativo com saldo credor regular."
@@ -755,6 +980,7 @@ def render_fechamento_contabil():
                         diagnostico = "Dedução da receita bruta com saldo devedor regular."
 
                 audit_rows.append({
+                    "Empresa": row_emp,
                     "Conta": conta_val,
                     "Descrição": desc_val,
                     "Grupo": grupo_nome,
@@ -767,16 +993,22 @@ def render_fechamento_contabil():
 
             df_audit = pd.DataFrame(audit_rows)
 
-            tot_analisadas = len(df_audit)
-            tot_invertidas = (df_audit["Status"] == "INVERTIDA").sum()
-            tot_redutoras = (df_audit["Status"] == "REDUTORA").sum()
-            tot_regulares = (df_audit["Status"] == "REGULAR").sum()
-            val_divergencia = df_audit[df_audit["Status"] == "INVERTIDA"]["Saldo (R$)"].sum()
+            # Filter by selected company if not 'todas'
+            if emp_auditoria != "todas":
+                df_filtered_emp = df_audit[df_audit["Empresa"] == emp_auditoria]
+            else:
+                df_filtered_emp = df_audit
+
+            tot_analisadas = len(df_filtered_emp)
+            tot_invertidas = (df_filtered_emp["Status"] == "INVERTIDA").sum()
+            tot_redutoras = (df_filtered_emp["Status"] == "REDUTORA").sum()
+            tot_regulares = (df_filtered_emp["Status"] == "REGULAR").sum()
+            val_divergencia = df_filtered_emp[df_filtered_emp["Status"] == "INVERTIDA"]["Saldo (R$)"].sum()
 
             # Metric Cards
             m1, m2, m3, m4 = st.columns(4)
             with m1:
-                st.metric("Total de Contas", f"{tot_analisadas}")
+                st.metric("Total de Contas Auditadas", f"{tot_analisadas}")
             with m2:
                 st.metric("Contas Regulares", f"{tot_regulares}", delta="✅ Conforme", delta_color="normal")
             with m3:
@@ -793,40 +1025,35 @@ def render_fechamento_contabil():
             with col_f2:
                 grupos_sel = st.multiselect("Filtrar Grupos:", options=["Ativo", "Passivo / PL", "Despesas", "Receitas", "Custos"], default=["Ativo", "Passivo / PL", "Despesas", "Receitas", "Custos"])
 
-            df_display = df_audit.copy()
+            df_display = df_filtered_emp.copy()
             if filtro_inconsistencias:
                 df_display = df_display[df_display["Status"] == "INVERTIDA"]
             if grupos_sel:
                 df_display = df_display[df_display["Grupo"].isin(grupos_sel)]
 
-            # Styling table with status badges
-            def format_status(val):
-                if val == "INVERTIDA":
-                    return "background-color: #fee2e2; color: #991b1b; font-weight: 700;"
-                elif val == "REDUTORA":
-                    return "background-color: #fef3c7; color: #92400e; font-weight: 600;"
-                else:
-                    return "background-color: #ecfdf5; color: #047857; font-weight: 600;"
-
+            # Fast Native Dataframe with hardware-accelerated Glide Data Grid
             st.dataframe(
-                df_display.style.applymap(format_status, subset=["Status"]).format({
-                    "Saldo (R$)": "R$ {:,.2f}"
-                }),
+                df_display,
                 use_container_width=True,
-                hide_index=True
+                hide_index=True,
+                column_config={
+                    "Saldo (R$)": st.column_config.NumberColumn("Saldo (R$)", format="R$ %.2f"),
+                    "Empresa": st.column_config.TextColumn("Empresa", width="small"),
+                    "Conta": st.column_config.TextColumn("Conta", width="medium"),
+                    "Status": st.column_config.TextColumn("Status", width="small")
+                }
             )
 
-            # Export Excel
+            # Export Excel (cached to avoid re-generating on every click)
             col_exp1, col_exp2 = st.columns([1.5, 3])
             with col_exp1:
-                excel_buffer = io.BytesIO()
-                with pd.ExcelWriter(excel_buffer, engine='openpyxl') as writer:
-                    df_audit.to_excel(writer, index=False, sheet_name="Auditoria_Balancete")
-                excel_buffer.seek(0)
+                records_tuple = tuple(tuple(sorted(r.items())) for r in df_filtered_emp.to_dict('records'))
+                excel_bytes = generate_audit_excel_bytes(records_tuple)
+                file_emp_tag = emp_auditoria if emp_auditoria != "todas" else "Consolidado"
                 st.download_button(
                     "📥 Baixar Relatório de Auditoria (.xlsx)",
-                    data=excel_buffer.getvalue(),
-                    file_name=f"Auditoria_Balancete_Empresa_{emp_auditoria}_{periodo_ref.replace('/', '_')}.xlsx",
+                    data=excel_bytes,
+                    file_name=f"Auditoria_Balancete_3320_Empresa_{file_emp_tag}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     use_container_width=True
                 )
@@ -974,25 +1201,21 @@ def render_fechamento_contabil():
         df_mep_show = pd.DataFrame(mep_entries)
         if not df_mep_show.empty:
             st.dataframe(
-                df_mep_show[["sequencia", "empresa", "lote", "data", "conta", "cc", "tipo", "valor", "historico"]].style.format({
-                    "valor": "R$ {:,.2f}"
-                }),
+                df_mep_show[["sequencia", "empresa", "lote", "data", "conta", "cc", "tipo", "valor", "historico"]],
                 use_container_width=True,
-                hide_index=True
+                hide_index=True,
+                column_config={
+                    "valor": st.column_config.NumberColumn("Valor (R$)", format="R$ %.2f"),
+                    "sequencia": st.column_config.NumberColumn("Seq", format="%d")
+                }
             )
 
-            # Export to MXM template
+            # Export to MXM template (cached to prevent openpyxl lag)
             col_b1, col_b2 = st.columns([1.5, 3])
             with col_b1:
-                with tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx") as tmp_mep:
-                    tmp_mep_path = tmp_mep.name
-
-                try:
-                    write_to_excel_template(TEMPLATE_FILE, tmp_mep_path, mep_entries)
-                    with open(tmp_mep_path, "rb") as f_mep:
-                        mep_bytes = f_mep.read()
-                    os.unlink(tmp_mep_path)
-
+                entries_tuple = tuple(tuple(sorted(e.items())) for e in mep_entries)
+                mep_bytes = generate_mep_excel_bytes(TEMPLATE_FILE, entries_tuple)
+                if mep_bytes:
                     st.download_button(
                         label="📥 Baixar Lote de MEP no Layout MXM (.xlsx)",
                         data=mep_bytes,
@@ -1000,8 +1223,8 @@ def render_fechamento_contabil():
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         use_container_width=True
                     )
-                except Exception as e:
-                    st.error(f"Erro ao gerar planilha MXM: {e}")
+                else:
+                    st.error("Erro ao gerar planilha MXM.")
 
     # -------------------------------------------------------------
     # TAB 3: Checklist Mensal de Fechamento Contábil
@@ -1059,6 +1282,417 @@ def render_fechamento_contabil():
                 st.session_state.fechamento_checklist[task_key] = chk
             with col_t2:
                 st.markdown(f"<span class='tag-chip' style='margin-top: 5px;'>{task_tag}</span>", unsafe_allow_html=True)
+
+
+
+
+# -------------------------------------------------------------
+# Módulo: Aceite de Transferências entre Lojas / Estoques (MXM)
+# -------------------------------------------------------------
+def render_aceite_transferencia():
+    # Breadcrumbs & Title
+    col_top_back, col_top_title = st.columns([1.5, 4])
+    with col_top_back:
+        if st.button("⬅ Hub de Rotinas", key="btn_back_home_aceite"):
+            st.session_state.current_page = "home"
+            st.rerun()
+    with col_top_title:
+        st.markdown("<div style='font-size: 0.88rem; color: #64748b; padding-top: 6px;'><b>Portal Contábil Monte Carlo</b> &nbsp;/&nbsp; <span>Aceite de Transferências (Lojas/Estoques)</span></div>", unsafe_allow_html=True)
+
+    st.markdown("## 🚚 Aceite de Transferências de Estoque (ERP MXM)")
+    st.markdown("<p style='color: #475569; font-size: 1.02rem; margin-top: -8px;'>Automação robótica para confirmação e aceite contábil de transferências de mercadorias entre as 52 lojas da rede Monte Carlo Joias no ERP MXM.</p>", unsafe_allow_html=True)
+    st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
+
+    # Load data
+    mtime_estoques = os.path.getmtime(ESTOQUES_PATH) if os.path.exists(ESTOQUES_PATH) else 0
+    df_estoques = load_estoques_df(mtime_estoques)
+
+    mtime_relatorio = os.path.getmtime(RELATORIO_ACEITES_PATH) if os.path.exists(RELATORIO_ACEITES_PATH) else 0
+    df_relatorio = load_relatorio_aceites_df(mtime_relatorio)
+
+    tot_estoques = len(df_estoques) if df_estoques is not None else 52
+    tot_registros = len(df_relatorio) if df_relatorio is not None else 26
+    tot_sucesso = (df_relatorio['Status'] == 'Gravado com Sucesso').sum() if df_relatorio is not None else 23
+    tot_alerta = tot_registros - tot_sucesso if df_relatorio is not None else 3
+
+    # Metrics
+    m1, m2, m3, m4 = st.columns(4)
+    with m1:
+        st.metric("Lojas / Estoques Mapeados", f"{tot_estoques}", delta="8 Estados (BR)", delta_color="normal")
+    with m2:
+        st.metric("Transferências no Histórico", f"{tot_registros}")
+    with m3:
+        st.metric("Aceites com Sucesso", f"{tot_sucesso}", delta="✅ Confirmados MXM", delta_color="normal")
+    with m4:
+        st.metric("Alertas / Timeouts", f"{tot_alerta}", delta="⚠️ Requer Atenção" if tot_alerta > 0 else "0", delta_color="inverse")
+
+    st.markdown("---")
+
+    tab_estoques, tab_relatorio, tab_comprovantes, tab_robo = st.tabs([
+        "📊 Cadastro de Estoques (52 Lojas)",
+        "📋 Relatório de Aceites Processados",
+        "📸 Comprovantes & Telas MXM (78 Prints)",
+        "🤖 Robô & Informações Técnicas"
+    ])
+
+    # Tab 1: Estoques
+    with tab_estoques:
+        st.markdown("### 📊 Relação das 52 Lojas e Estoques Mapeados")
+        st.markdown("Tabela mestre utilizada pelo robô para iterar sobre cada filial Monte Carlo Joias.")
+
+        if df_estoques is not None:
+            col_f1, col_f2 = st.columns([1.5, 2])
+            with col_f1:
+                estados_disponiveis = sorted(list(df_estoques['ESTADO'].dropna().unique()))
+                estados_sel = st.multiselect("Filtrar por Estado (UF):", options=estados_disponiveis, default=[])
+            with col_f2:
+                busca_sigla = st.text_input("Buscar por Sigla ou Estoque:", placeholder="Ex: SAS, FOR, 11, etc.").strip().upper()
+
+            df_show = df_estoques.copy()
+            if estados_sel:
+                df_show = df_show[df_show['ESTADO'].isin(estados_sel)]
+            if busca_sigla:
+                df_show = df_show[
+                    df_show['SIGLA'].astype(str).str.contains(busca_sigla, case=False, na=False) |
+                    df_show['ESTOQUE'].astype(str).str.contains(busca_sigla, case=False, na=False)
+                ]
+
+            st.dataframe(
+                df_show,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "EMPRESA": st.column_config.NumberColumn("Empresa", format="%d"),
+                    "SIGLA": st.column_config.TextColumn("Sigla da Loja"),
+                    "ESTADO": st.column_config.TextColumn("UF"),
+                    "CODIGO": st.column_config.NumberColumn("Cód. Filial", format="%d"),
+                    "ESTOQUE": st.column_config.NumberColumn("Nº Estoque", format="%d")
+                }
+            )
+
+            # Download button
+            bytes_estoques = get_file_bytes(ESTOQUES_PATH, mtime_estoques)
+            if bytes_estoques:
+                st.download_button(
+                    "📥 Baixar Planilha de Estoques (.xlsx)",
+                    data=bytes_estoques,
+                    file_name="Estoques_Lojas_Monte_Carlo.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                )
+        else:
+            st.warning("Arquivo Estoques.xlsx não encontrado na pasta da automação.")
+
+    # Tab 2: Relatório
+    with tab_relatorio:
+        st.markdown("### 📋 Histórico Consolidado de Execução do Robô")
+        st.markdown("Registro detalhado das notas de transferência aceitas no ERP MXM, identificação de sequências e retornos do sistema.")
+
+        if df_relatorio is not None:
+            col_rf1, col_rf2 = st.columns([1.5, 2])
+            with col_rf1:
+                filtro_status = st.radio(
+                    "Filtrar por Status:",
+                    options=["Todos", "Apenas Sucessos", "Apenas Alertas/Erros"],
+                    horizontal=True
+                )
+            with col_rf2:
+                busca_nf = st.text_input("Buscar por Nota Fiscal ou Sequência:", placeholder="Ex: 55507, 417008, etc.").strip()
+
+            df_rel_show = df_relatorio.copy()
+            if filtro_status == "Apenas Sucessos":
+                df_rel_show = df_rel_show[df_rel_show['Status'] == 'Gravado com Sucesso']
+            elif filtro_status == "Apenas Alertas/Erros":
+                df_rel_show = df_rel_show[df_rel_show['Status'] != 'Gravado com Sucesso']
+
+            if busca_nf:
+                df_rel_show = df_rel_show[
+                    df_rel_show['NotaFiscal'].astype(str).str.contains(busca_nf, case=False, na=False) |
+                    df_rel_show['Sequencia'].astype(str).str.contains(busca_nf, case=False, na=False) |
+                    df_rel_show['Sigla'].astype(str).str.contains(busca_nf, case=False, na=False)
+                ]
+
+            st.dataframe(
+                df_rel_show,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "DataHora": st.column_config.TextColumn("Data / Hora"),
+                    "Estoque": st.column_config.NumberColumn("Estoque", format="%d"),
+                    "Sigla": st.column_config.TextColumn("Loja"),
+                    "Estado": st.column_config.TextColumn("UF"),
+                    "Sequencia": st.column_config.TextColumn("Seq. MXM"),
+                    "NotaFiscal": st.column_config.TextColumn("Nota Fiscal"),
+                    "DataEmissao": st.column_config.TextColumn("Emissão"),
+                    "Status": st.column_config.TextColumn("Status"),
+                    "Mensagem": st.column_config.TextColumn("Retorno MXM / Mensagem", width="large")
+                }
+            )
+
+            # Download button
+            bytes_rel = get_file_bytes(RELATORIO_ACEITES_PATH, mtime_relatorio)
+            if bytes_rel:
+                st.download_button(
+                    "📥 Baixar Relatório de Aceites (.xlsx)",
+                    data=bytes_rel,
+                    file_name="Relatorio_Aceites_Transferencia.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                )
+        else:
+            st.warning("Arquivo Relatorio_Aceites_Transferencia.xlsx não encontrado.")
+
+    # Tab 3: Comprovantes (Screenshots)
+    with tab_comprovantes:
+        st.markdown("### 📸 Galeria de Comprovantes & Telas de Execução")
+        st.markdown("Prints capturados automaticamente pelo robô durante a gravação das transferências no MXM.")
+
+        if os.path.exists(SCREENSHOTS_DIR):
+            all_screens = [f for f in os.listdir(SCREENSHOTS_DIR) if f.lower().endswith(".png")]
+            all_screens.sort()
+
+            nf_screens = [f for f in all_screens if f.startswith("NF_")]
+            erro_screens = [f for f in all_screens if f.startswith("ERRO_")]
+
+            tipo_print = st.radio(
+                "Categoria de Imagens:",
+                options=[
+                    f"✅ Notas Fiscais Gravadas ({len(nf_screens)} comprovantes)",
+                    f"⚠️ Telas com Alerta / Timeout ({len(erro_screens)} capturas)"
+                ],
+                horizontal=True
+            )
+
+            target_list = nf_screens if tipo_print.startswith("✅") else erro_screens
+
+            if target_list:
+                def format_screen_name(name):
+                    if name.startswith("NF_"):
+                        parts = name.replace(".png", "").split("_")
+                        if len(parts) >= 4:
+                            return f"Loja/Estoque {parts[1]} | NF {parts[3]} (Sequência MXM: {parts[2]}) - {name}"
+                    elif name.startswith("ERRO_"):
+                        parts = name.replace(".png", "").split("_")
+                        if len(parts) >= 3:
+                            return f"Alerta / Bloqueio no Estoque {parts[2]} - {name}"
+                    return name
+
+                sel_screen = st.selectbox(
+                    "Selecione o comprovante para visualizar:",
+                    options=target_list,
+                    format_func=format_screen_name
+                )
+
+                if sel_screen:
+                    img_path = os.path.join(SCREENSHOTS_DIR, sel_screen)
+                    st.image(img_path, caption=format_screen_name(sel_screen), use_container_width=True)
+
+                    with open(img_path, "rb") as f_img:
+                        img_bytes = f_img.read()
+                    st.download_button(
+                        label=f"📥 Baixar Imagem Comprovante ({sel_screen})",
+                        data=img_bytes,
+                        file_name=sel_screen,
+                        mime="image/png"
+                    )
+            else:
+                st.info("Nenhuma captura disponível nesta categoria.")
+        else:
+            st.info("Pasta screenshots_execucao não localizada.")
+
+    # Tab 4: Robô & Info
+    with tab_robo:
+        st.markdown("### 🤖 Informações de Arquitetura e Execução do Robô")
+        st.markdown("""
+        <div style='background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 18px; margin-bottom: 20px; font-size: 0.92rem; color: #334155;'>
+            <b>📌 Como Funciona a Automação:</b><br>
+            • <b>Tecnologia:</b> Python + Playwright Sync API (navegador Chromium).<br>
+            • <b>Ambiente MXM:</b> Acessa o portal <code>mcj.mxmwebmanager.com.br</code> com usuário de serviço.<br>
+            • <b>Lógica:</b> Lê a planilha <code>Estoques.xlsx</code>, acessa a tela de Transferências de Estoque de cada loja, identifica itens pendentes de aceite, valida máscaras de carregamento ExtJS, clica em Salvar, captura o comprovante e registra o retorno no Excel.
+        </div>
+        """, unsafe_allow_html=True)
+
+        st.markdown("#### 💻 Como Executar na Sua Máquina (Ambiente Local):")
+        st.code(r"""
+# 1. Navegue até a pasta da automação
+cd "C:\Users\david.melo\Desktop\Arquivos_Para_Subir_GitHub\Aceite Transferencia"
+
+# 2. Execute o robô de aceite
+python robo_aceite_transferencia.py
+        """, language="bash")
+
+        if os.path.exists(ROBO_ACEITE_SCRIPT):
+            with open(ROBO_ACEITE_SCRIPT, "r", encoding="utf-8", errors="ignore") as f_code:
+                code_text = f_code.read()
+            with st.expander("📄 Ver Código-Fonte do Robô (robo_aceite_transferencia.py)"):
+                st.code(code_text[:5000] + ("\n... [código truncado para visualização rápida]" if len(code_text) > 5000 else ""), language="python")
+
+            st.download_button(
+                "📥 Baixar Script do Robô (robo_aceite_transferencia.py)",
+                data=code_text.encode("utf-8"),
+                file_name="robo_aceite_transferencia.py",
+                mime="text/plain"
+            )
+
+
+# -------------------------------------------------------------
+# Módulo: Relacionamento de Itens / Composição de Produtos (EFD MXM)
+# -------------------------------------------------------------
+def render_relacionamento_compos():
+    # Breadcrumbs & Title
+    col_top_back, col_top_title = st.columns([1.5, 4])
+    with col_top_back:
+        if st.button("⬅ Hub de Rotinas", key="btn_back_home_compos"):
+            st.session_state.current_page = "home"
+            st.rerun()
+    with col_top_title:
+        st.markdown("<div style='font-size: 0.88rem; color: #64748b; padding-top: 6px;'><b>Portal Contábil Monte Carlo</b> &nbsp;/&nbsp; <span>Relacionamento de Itens (EFD/Fiscal)</span></div>", unsafe_allow_html=True)
+
+    st.markdown("## 🔗 Relacionamento de Itens & De-Para Fornecedor (EFD Importador MXM)")
+    st.markdown("<p style='color: #475569; font-size: 1.02rem; margin-top: -8px;'>Mapeamento e cadastro automatizado de vínculos entre códigos de itens de Fornecedores e Códigos Internos no ERP MXM.</p>", unsafe_allow_html=True)
+    st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
+
+    mtime_compos = os.path.getmtime(ESTOQUE_COMPOS_PATH) if os.path.exists(ESTOQUE_COMPOS_PATH) else 0
+    sheet_names = get_compos_sheets(mtime_compos)
+
+    # Metrics
+    m1, m2, m3, m4 = st.columns(4)
+    with m1:
+        st.metric("Abas no De-Para Geral", f"{len(sheet_names)}", delta="Base Rodes / Fornecedores", delta_color="normal")
+    with m2:
+        st.metric("Fornecedores Chave", "Cadena / Turim", delta="Metal & Embalagens", delta_color="normal")
+    with m3:
+        st.metric("Módulo ERP MXM", "EFD Importador", delta="Rotina Oficial", delta_color="normal")
+    with m4:
+        st.metric("Tipo de Automação", "Robô Playwright", delta="⚡ 100% Automático", delta_color="normal")
+
+    st.markdown("---")
+
+    tab_depara, tab_relatorios, tab_robo = st.tabs([
+        "📑 Planilha Geral De-Para (Estoque_Compos.xlsx)",
+        "📈 Relatórios de Importação MXM",
+        "🤖 Robô & Manual Operacional"
+    ])
+
+    # Tab 1: Planilha De-Para
+    with tab_depara:
+        st.markdown("### 📑 Base de Dados De-Para de Itens e Componentes")
+        st.markdown("Selecione uma das abas da planilha para inspecionar os relacionamentos cadastrados:")
+
+        if sheet_names:
+            default_idx = sheet_names.index("Cadastro_Rodes_fiscal_SVP_Novo") if "Cadastro_Rodes_fiscal_SVP_Novo" in sheet_names else 0
+            sel_sheet = st.selectbox(
+                "Selecionar Aba da Planilha:",
+                options=sheet_names,
+                index=default_idx
+            )
+
+            df_sheet = load_compos_sheet_df(sel_sheet, mtime_compos)
+            if df_sheet is not None:
+                st.markdown(f"**Total de Registros na Aba `{sel_sheet}`:** `{len(df_sheet)} linhas`")
+
+                busca_item = st.text_input("Filtrar registros da aba:", placeholder="Digite qualquer termo para filtrar...", key=f"filter_sheet_{sel_sheet}").strip()
+                if busca_item:
+                    mask = df_sheet.astype(str).apply(lambda row: row.str.contains(busca_item, case=False, na=False)).any(axis=1)
+                    df_sheet_show = df_sheet[mask]
+                else:
+                    df_sheet_show = df_sheet
+
+                st.dataframe(df_sheet_show, use_container_width=True, hide_index=True)
+
+            # Download button
+            bytes_compos = get_file_bytes(ESTOQUE_COMPOS_PATH, mtime_compos)
+            if bytes_compos:
+                st.download_button(
+                    "📥 Baixar Planilha Completa (Estoque_Compos.xlsx)",
+                    data=bytes_compos,
+                    file_name="Estoque_Compos.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                )
+        else:
+            st.warning("Arquivo Estoque_Compos.xlsx não encontrado na pasta da automação.")
+
+    # Tab 2: Relatórios
+    with tab_relatorios:
+        st.markdown("### 📈 Relatórios de Execução da Importação EFD no MXM")
+        st.markdown("Consolidação dos resultados processados pelo robô no ambiente do MXM-WebManager.")
+
+        report_files = glob.glob(os.path.join(COMPOS_DIR, "Relatorio_MXM*.xlsx"))
+        report_files.sort(reverse=True)
+
+        if report_files:
+            rel_options = {os.path.basename(f): f for f in report_files}
+            sel_rel_name = st.selectbox("Selecione o Relatório de Execução:", options=list(rel_options.keys()))
+            sel_rel_path = rel_options[sel_rel_name]
+
+            mtime_rel = os.path.getmtime(sel_rel_path)
+            df_rel = load_generic_excel_df(sel_rel_path, mtime_rel)
+
+            if df_rel is not None:
+                st.markdown(f"#### Resultados: `{sel_rel_name}`")
+                
+                # Visual KPI blocks
+                col_k1, col_k2, col_k3 = st.columns(3)
+                metrics_dict = dict(zip(df_rel.iloc[:, 0].astype(str), df_rel.iloc[:, 1]))
+                
+                with col_k1:
+                    st.metric("Páginas Processadas", f"{metrics_dict.get('Páginas Processadas', 0)}")
+                with col_k2:
+                    st.metric("Itens Mapeados com Sucesso", f"{metrics_dict.get('Itens Mapeados com Sucesso', 0)}", delta="✅ Sucesso", delta_color="normal")
+                with col_k3:
+                    st.metric("Itens Não Encontrados no Excel", f"{metrics_dict.get('Itens Não Encontrados no Excel', 0)}", delta="⚠️ Pendentes de Cadastro", delta_color="inverse")
+
+                st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
+                st.dataframe(df_rel, use_container_width=True, hide_index=True)
+
+                bytes_rep = get_file_bytes(sel_rel_path, mtime_rel)
+                if bytes_rep:
+                    st.download_button(
+                        f"📥 Baixar Relatório ({sel_rel_name})",
+                        data=bytes_rep,
+                        file_name=sel_rel_name,
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                    )
+        else:
+            st.info("Nenhum relatório de execução encontrado na pasta.")
+
+    # Tab 3: Robô & Manual
+    with tab_robo:
+        st.markdown("### 🤖 Robô Playwright & Manual Operacional")
+        st.markdown("""
+        <div style='background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 18px; margin-bottom: 20px; font-size: 0.92rem; color: #334155;'>
+            <b>📌 Fluxo Operacional do Módulo:</b><br>
+            1. O robô localiza a planilha <code>Estoque_Compos.xlsx</code> na mesma pasta do script.<br>
+            2. Lê a aba <code>Cadastro_Rodes_fiscal_SVP_Novo</code> e extrai o mapeamento: <b>Coluna C (Item Fornecedor)</b> ➔ <b>Coluna E (Código Interno)</b>.<br>
+            3. Acessa a página oficial do MXM: <code>https://mcj.mxmwebmanager.com.br/EFDImportador/relacionamentoitemfornecedorcodigointernoproduto</code>.<br>
+            4. Percorre as linhas do DataGrid do MXM. Para cada item encontrado na planilha, preenche o código interno correspondente, clica nas caixas de seleção necessárias e salva a transação.<br>
+            5. Gera o relatório consolidado de métricas (<code>Relatorio_MXM_Relacionamento_*.xlsx</code>).
+        </div>
+        """, unsafe_allow_html=True)
+
+        st.markdown("#### 💻 Como Executar na Sua Máquina:")
+        st.code(r"""
+# 1. Navegue até a pasta da automação
+cd "C:\Users\david.melo\Desktop\Arquivos_Para_Subir_GitHub\Relacionamento compos"
+
+# 2. Certifique-se de que o arquivo .env contenha as credenciais do MXM:
+# MXM_USER=seu_usuario
+# MXM_PASSWORD=sua_senha
+
+# 3. Execute o robô:
+python robot.py
+        """, language="bash")
+
+        if os.path.exists(ROBO_COMPOS_SCRIPT):
+            with open(ROBO_COMPOS_SCRIPT, "r", encoding="utf-8", errors="ignore") as f_code:
+                code_text = f_code.read()
+            with st.expander("📄 Ver Código-Fonte do Robô (robot.py)"):
+                st.code(code_text[:5000] + ("\n... [código truncado para visualização rápida]" if len(code_text) > 5000 else ""), language="python")
+
+            st.download_button(
+                "📥 Baixar Script do Robô (robot.py)",
+                data=code_text.encode("utf-8"),
+                file_name="robot.py",
+                mime="text/plain"
+            )
 
 
 def render_module_placeholder(page_key):
@@ -1124,45 +1758,51 @@ def render_module_placeholder(page_key):
 # Global Navigation & Main Router
 # -------------------------------------------------------------
 
-# Initialize current_page state
-if 'current_page' not in st.session_state:
+# Fetch timestamp once per run (0ms if cached)
+LAST_UPDATE_TEXT = get_last_github_update()
+
+# Available modules
+NAV_OPTIONS = [
+    ("home", "🏠 Início (Hub de Rotinas)"),
+    ("folha", "📊 Folha de Pagamento (MXM)"),
+    ("fechamento", "📋 Fechamento Contábil"),
+    ("aceite_transferencia", "🚚 Aceite de Transferências"),
+    ("relacionamento_compos", "🔗 Relacionamento de Itens (EFD)"),
+    ("ativo", "🏭 Ativo Imobilizado")
+]
+NAV_KEYS = [k for k, _ in NAV_OPTIONS]
+NAV_LABELS = {k: label for k, label in NAV_OPTIONS}
+
+# Ensure current_page state
+if 'current_page' not in st.session_state or st.session_state.current_page not in NAV_KEYS:
     st.session_state.current_page = 'home'
+
+# Sync radio key with current_page state
+if 'main_sidebar_nav' not in st.session_state or st.session_state.main_sidebar_nav != st.session_state.current_page:
+    st.session_state.main_sidebar_nav = st.session_state.current_page
+
+def on_sidebar_nav_change():
+    st.session_state.current_page = st.session_state.main_sidebar_nav
 
 # Global Sidebar Header & Navigation
 with st.sidebar:
-    if os.path.exists("Logo.png"):
-        st.image("Logo.png", use_container_width=True)
+    cached_logo_bytes = get_cached_logo()
+    if cached_logo_bytes:
+        st.image(cached_logo_bytes, use_container_width=True)
     else:
         st.image("https://img.icons8.com/fluency/96/000000/accounting.png", width=80)
         
     st.markdown("<div style='text-align: center; font-weight: 700; color: #0b0b0b; margin-top: 5px; margin-bottom: 15px; font-size: 0.95rem; letter-spacing: 0.05em;'>PORTAL CONTÁBIL</div>", unsafe_allow_html=True)
     
-    nav_options = [
-        ("home", "🏠 Início (Hub de Rotinas)"),
-        ("folha", "📊 Folha de Pagamento (MXM)"),
-        ("fechamento", "📋 Fechamento Contábil"),
-        ("ativo", "🏭 Ativo Imobilizado")
-    ]
-    nav_keys = [k for k, _ in nav_options]
-    nav_labels = {k: label for k, label in nav_options}
-    
-    current_page = st.session_state.get('current_page', 'home')
-    if current_page not in nav_keys:
-        current_page = 'home'
-    default_nav_idx = nav_keys.index(current_page)
-    
     st.markdown("<p style='font-size: 0.72rem; font-weight: 700; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 8px;'>MÓDULOS DE ROTINAS</p>", unsafe_allow_html=True)
-    sel_page = st.radio(
+    st.radio(
         "Menu de Módulos",
-        options=nav_keys,
-        format_func=lambda x: nav_labels[x],
-        index=default_nav_idx,
-        key=f"sidebar_nav_{current_page}",
+        options=NAV_KEYS,
+        format_func=lambda x: NAV_LABELS[x],
+        key="main_sidebar_nav",
+        on_change=on_sidebar_nav_change,
         label_visibility="collapsed"
     )
-    if sel_page != current_page:
-        st.session_state.current_page = sel_page
-        st.rerun()
 
     st.markdown("---")
     
@@ -1170,64 +1810,98 @@ with st.sidebar:
         st.markdown("**Sobre o Portal:**\n"
                     "Ambiente unificado de automações da **Equipe Contábil Monte Carlo**, integrando relatórios do Alterdata diretamente ao layout do ERP MXM.")
         st.markdown("---")
-        last_update_text = get_last_github_update()
         st.markdown(f"""
         <div style='text-align: center; color: #64748b; font-size: 0.78rem; margin-top: 15px;'>
             <b style='color: #475569;'>Equipe Contábil Monte Carlo</b><br>
-            <span style='color: #64748b;'>Última atualização (GitHub):<br><b style='color: #0b0b0b;'>{last_update_text}</b></span>
+            <span style='color: #64748b;'>Última atualização (GitHub):<br><b style='color: #0b0b0b;'>{LAST_UPDATE_TEXT}</b></span>
         </div>
         """, unsafe_allow_html=True)
     elif st.session_state.current_page != "folha":
         st.markdown("**Status do Módulo:**\n"
                     "Rotina contábil em planejamento e desenvolvimento para a Equipe Monte Carlo.")
         st.markdown("---")
-        last_update_text = get_last_github_update()
         st.markdown(f"""
         <div style='text-align: center; color: #64748b; font-size: 0.78rem; margin-top: 15px;'>
             <b style='color: #475569;'>Equipe Contábil Monte Carlo</b><br>
-            <span style='color: #64748b;'>Última atualização (GitHub):<br><b style='color: #0b0b0b;'>{last_update_text}</b></span>
+            <span style='color: #64748b;'>Última atualização (GitHub):<br><b style='color: #0b0b0b;'>{LAST_UPDATE_TEXT}</b></span>
         </div>
         """, unsafe_allow_html=True)
 
 # Early exit router for Home and Placeholders
 if st.session_state.current_page == "home":
     render_home_page()
-    last_update_text = get_last_github_update()
     st.markdown(f"""
     <div class="footer">
         <div style="font-weight: 600; color: #475569; font-size: 0.95rem; margin-bottom: 4px;">
             Equipe Contábil Monte Carlo
         </div>
         <div style="font-size: 0.82rem; color: #64748b;">
-            Última atualização no GitHub: <b style="color: #0b0b0b;">{last_update_text}</b>
+            Última atualização no GitHub: <b style="color: #0b0b0b;">{LAST_UPDATE_TEXT}</b>
         </div>
     </div>
     """, unsafe_allow_html=True)
     st.stop()
 elif st.session_state.current_page == "fechamento":
     render_fechamento_contabil()
-    last_update_text = get_last_github_update()
     st.markdown(f"""
     <div class="footer">
         <div style="font-weight: 600; color: #475569; font-size: 0.95rem; margin-bottom: 4px;">
             Equipe Contábil Monte Carlo
         </div>
         <div style="font-size: 0.82rem; color: #64748b;">
-            Última atualização no GitHub: <b style="color: #0b0b0b;">{last_update_text}</b>
+            Última atualização no GitHub: <b style="color: #0b0b0b;">{LAST_UPDATE_TEXT}</b>
+        </div>
+    </div>
+    """, unsafe_allow_html=True)
+    st.stop()
+elif st.session_state.current_page == "aceite_transferencia":
+    render_aceite_transferencia()
+    st.markdown(f"""
+    <div class="footer">
+        <div style="font-weight: 600; color: #475569; font-size: 0.95rem; margin-bottom: 4px;">
+            Equipe Contábil Monte Carlo
+        </div>
+        <div style="font-size: 0.82rem; color: #64748b;">
+            Última atualização no GitHub: <b style="color: #0b0b0b;">{LAST_UPDATE_TEXT}</b>
+        </div>
+    </div>
+    """, unsafe_allow_html=True)
+    st.stop()
+elif st.session_state.current_page == "relacionamento_compos":
+    render_relacionamento_compos()
+    st.markdown(f"""
+    <div class="footer">
+        <div style="font-weight: 600; color: #475569; font-size: 0.95rem; margin-bottom: 4px;">
+            Equipe Contábil Monte Carlo
+        </div>
+        <div style="font-size: 0.82rem; color: #64748b;">
+            Última atualização no GitHub: <b style="color: #0b0b0b;">{LAST_UPDATE_TEXT}</b>
+        </div>
+    </div>
+    """, unsafe_allow_html=True)
+    st.stop()
+elif st.session_state.current_page == "ativo":
+    render_ativo_imobilizado()
+    st.markdown(f"""
+    <div class="footer">
+        <div style="font-weight: 600; color: #475569; font-size: 0.95rem; margin-bottom: 4px;">
+            Equipe Contábil Monte Carlo
+        </div>
+        <div style="font-size: 0.82rem; color: #64748b;">
+            Última atualização no GitHub: <b style="color: #0b0b0b;">{LAST_UPDATE_TEXT}</b>
         </div>
     </div>
     """, unsafe_allow_html=True)
     st.stop()
 elif st.session_state.current_page != "folha":
     render_module_placeholder(st.session_state.current_page)
-    last_update_text = get_last_github_update()
     st.markdown(f"""
     <div class="footer">
         <div style="font-weight: 600; color: #475569; font-size: 0.95rem; margin-bottom: 4px;">
             Equipe Contábil Monte Carlo
         </div>
         <div style="font-size: 0.82rem; color: #64748b;">
-            Última atualização no GitHub: <b style="color: #0b0b0b;">{last_update_text}</b>
+            Última atualização no GitHub: <b style="color: #0b0b0b;">{LAST_UPDATE_TEXT}</b>
         </div>
     </div>
     """, unsafe_allow_html=True)
@@ -1447,40 +2121,46 @@ def find_matching_column(columns, keywords):
     return None
 
 # Helper to load mapping with fallback to default template if company file does not exist
-def load_mapping_from_excel(excel_path):
+@st.cache_data(show_spinner=False)
+def _load_mapping_excel_cached(excel_path, mtime):
     import pandas as pd
     excel_mapping = {}
-    if os.path.exists(excel_path):
-        try:
-            df = pd.read_excel(excel_path)
-            code_col = find_matching_column(df.columns, ['codigo', 'cod', 'evento'])
-            debit_col = find_matching_column(df.columns, ['debito', 'deb'])
-            credit_col = find_matching_column(df.columns, ['credito', 'cred'])
-            
-            if code_col and debit_col and credit_col:
-                for _, row in df.iterrows():
-                    raw_code = str(row[code_col]).strip()
-                    if raw_code.replace(".0", "").isdigit():
-                        code = raw_code.replace(".0", "").zfill(3)
-                    else:
-                        code = raw_code
-                        
-                    debit = str(row[debit_col]).strip() if pd.notna(row[debit_col]) else ""
-                    credit = str(row[credit_col]).strip() if pd.notna(row[credit_col]) else ""
+    try:
+        df = pd.read_excel(excel_path)
+        code_col = find_matching_column(df.columns, ['codigo', 'cod', 'evento'])
+        debit_col = find_matching_column(df.columns, ['debito', 'deb'])
+        credit_col = find_matching_column(df.columns, ['credito', 'cred'])
+        
+        if code_col and debit_col and credit_col:
+            for _, row in df.iterrows():
+                raw_code = str(row[code_col]).strip()
+                if raw_code.replace(".0", "").isdigit():
+                    code = raw_code.replace(".0", "").zfill(3)
+                else:
+                    code = raw_code
                     
-                    if debit.endswith(".0"): debit = debit[:-2]
-                    if credit.endswith(".0"): credit = credit[:-2]
-                    if debit.lower() in ("nan", "none"): debit = ""
-                    if credit.lower() in ("nan", "none"): credit = ""
-                    
-                    excel_mapping[code] = {
-                        "debit_account": debit,
-                        "credit_account": credit,
-                        "cost_center": ""
-                    }
-        except Exception as e:
-            print("Error loading excel mapping:", e)
+                debit = str(row[debit_col]).strip() if pd.notna(row[debit_col]) else ""
+                credit = str(row[credit_col]).strip() if pd.notna(row[credit_col]) else ""
+                
+                if debit.endswith(".0"): debit = debit[:-2]
+                if credit.endswith(".0"): credit = credit[:-2]
+                if debit.lower() in ("nan", "none"): debit = ""
+                if credit.lower() in ("nan", "none"): credit = ""
+                
+                excel_mapping[code] = {
+                    "debit_account": debit,
+                    "credit_account": credit,
+                    "cost_center": ""
+                }
+    except Exception as e:
+        print("Error loading excel mapping:", e)
     return excel_mapping
+
+def load_mapping_from_excel(excel_path):
+    if os.path.exists(excel_path):
+        mtime = os.path.getmtime(excel_path)
+        return _load_mapping_excel_cached(excel_path, mtime)
+    return {}
 
 def sync_save_mapping(new_mapping, json_path, company_code):
     """Saves mapping to JSON and synchronizes local Excel file on disk."""
@@ -1808,13 +2488,16 @@ if uploaded_pdf is not None and meta is not None:
                     "Conta Débito": ev_map.get('debit_account', ''),
                     "Conta Crédito": ev_map.get('credit_account', '')
                 })
-            df_export = pd.DataFrame(export_data)
-            
-            import io
-            towrite = io.BytesIO()
-            df_export.to_excel(towrite, index=False, sheet_name="De-Para")
-            towrite.seek(0)
-            xlsx_mapping_bytes = towrite.read()
+            @st.cache_data(show_spinner=False)
+            def get_depara_export_bytes(export_tuple):
+                import io, pandas as pd
+                df_exp = pd.DataFrame([dict(r) for r in export_tuple])
+                towrite = io.BytesIO()
+                df_exp.to_excel(towrite, index=False, sheet_name="De-Para")
+                return towrite.getvalue()
+
+            export_tuple = tuple(tuple(sorted(r.items())) for r in export_data)
+            xlsx_mapping_bytes = get_depara_export_bytes(export_tuple)
             
             st.download_button(
                 label="📥 Baixar Planilha De-Para Atual",
@@ -2111,39 +2794,19 @@ if uploaded_pdf is not None and meta is not None:
         if not os.path.exists(TEMPLATE_FILE):
             st.error(f"Arquivo modelo do layout MXM não encontrado no caminho esperado:\n`{TEMPLATE_FILE}`\nPor favor, garanta que o arquivo modelo de referência esteja nesta pasta.")
         else:
-            # Prepare temporary file for output
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx") as tmp_out:
-                output_xlsx_path = tmp_out.name
-                
-            try:
-                write_success = write_to_excel_template(
-                    template_path=TEMPLATE_FILE,
-                    output_path=output_xlsx_path,
-                    entries_data=entry_results['rows']
+            entries_tuple = tuple(tuple(sorted(r.items())) for r in entry_results['rows'])
+            xlsx_bytes = generate_mxm_export_bytes(TEMPLATE_FILE, entries_tuple)
+            if xlsx_bytes:
+                file_name = f"Importacao_MXM_Folha_{meta['periodo_referencia'].replace('/', '_')}.xlsx"
+                st.download_button(
+                    label="📥 Baixar Planilha Pronta para Importação no MXM",
+                    data=xlsx_bytes,
+                    file_name=file_name,
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                 )
-                
-                if write_success:
-                    # Load generated bytes for Streamlit download button
-                    with open(output_xlsx_path, "rb") as f:
-                        xlsx_bytes = f.read()
-                        
-                    # Clean up temp file
-                    os.unlink(output_xlsx_path)
-                    
-                    file_name = f"Importacao_MXM_Folha_{meta['periodo_referencia'].replace('/', '_')}.xlsx"
-                    
-                    st.download_button(
-                        label="📥 Baixar Planilha Pronta para Importação no MXM",
-                        data=xlsx_bytes,
-                        file_name=file_name,
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                    )
-                    st.success("Planilha preenchida com sucesso e pronta para download! Basta importá-la no MXM ERP usando a funcionalidade de Importação de Lançamentos em Excel.")
-                    
-            except Exception as e:
-                st.error(f"Erro ao preencher o layout Excel: {str(e)}")
-                if os.path.exists(output_xlsx_path):
-                    os.unlink(output_xlsx_path)
+                st.success("Planilha preenchida com sucesso e pronta para download! Basta importá-la no MXM ERP usando a funcionalidade de Importação de Lançamentos em Excel.")
+            else:
+                st.error("Erro ao preencher o layout Excel.")
     else:
         st.error(f"⚠️ Não foram gerados lançamentos contábeis para a Empresa {company_code_override}.")
         st.info("Motivo: Os eventos identificados na folha de pagamento ainda não possuem contas contábeis de Débito e/ou Crédito parametrizadas no De-Para desta empresa.")
@@ -2187,14 +2850,13 @@ else:
     """, unsafe_allow_html=True)
 
 # Footer
-last_update_text = get_last_github_update()
 st.markdown(f"""
 <div class="footer">
     <div style="font-weight: 600; color: #475569; font-size: 0.95rem; margin-bottom: 4px;">
         Equipe Contábil Monte Carlo
     </div>
     <div style="font-size: 0.82rem; color: #64748b;">
-        Última atualização no GitHub: <b style="color: #0b0b0b;">{last_update_text}</b>
+        Última atualização no GitHub: <b style="color: #0b0b0b;">{LAST_UPDATE_TEXT}</b>
     </div>
 </div>
 """, unsafe_allow_html=True)

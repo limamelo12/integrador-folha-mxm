@@ -4,6 +4,10 @@ __pycache__/
 *$py.class
 *.tmp
 
+# Credentials & environment variables
+.env
+**/.env
+
 # Sensitive data / personal payroll PDFs
 *.pdf
 .user_uploaded/
