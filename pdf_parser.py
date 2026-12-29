@@ -1,5 +1,14 @@
 import re
+import unicodedata
 import pdfplumber
+
+
+def _strip_accents(s: str) -> str:
+    if not s:
+        return ""
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKD", str(s)) if not unicodedata.combining(ch)
+    ).lower().strip()
 
 def clean_value(val_str):
     """Converts a Brazilian format number string (e.g. 1.233.265,90 or -1.200,00) to float."""
@@ -60,7 +69,7 @@ def parse_payroll_pdf(pdf_path):
     re_empresa_simple = re.compile(r"Empresa\s*:\s*(.*)", re.IGNORECASE)
     re_cnpj = re.compile(r"(?:CNPJ|PAJ|CEI)(?:\/CEI)?\s*:\s*([\w\.\-\/]+)")
     re_periodo = re.compile(r"(?:Ref\.|Período)\s*:\s*([\d\/]+)\s*a\s*([\d\/]+)")
-    re_tipo_processo = re.compile(r"Tipo\s*Processo\s*:\s*([\w\s]+?)(?:\s+Página|\s+Pagina|\s*$)", re.IGNORECASE)
+    re_tipo_processo = re.compile(r"Tipo\s*(?:de\s*)?Processo\s*:\s*([^\n]+?)(?:\s+Página|\s+Pagina|\s+Emissão|\s+Emissao|\s*$)", re.IGNORECASE)
     
     # Event regexes
     # Format A (1 value + 1 quantity): 001 SALARIO BASE 12.345,67 15
@@ -166,15 +175,15 @@ def parse_payroll_pdf(pdf_path):
                     if len(parts) == 3:
                         filiais[current_code]['metadata']['periodo_referencia'] = f"{parts[1]}/{parts[2]}"
                         
-                # Extract Tipo Processo (Folha, Rescisão, Férias)
+                # Extract Tipo Processo (Folha Mensal, Rescisão, Férias, 13º Salário)
                 m_proc = re_tipo_processo.search(line_str)
                 if m_proc:
-                    p_val = m_proc.group(1).lower().strip()
+                    p_val = _strip_accents(m_proc.group(1))
                     if 'rescis' in p_val:
                         filiais[current_code]['metadata']['tipo_processo'] = 'rescisao'
                     elif 'feria' in p_val:
                         filiais[current_code]['metadata']['tipo_processo'] = 'ferias'
-                    elif '13' in p_val or 'decimo' in p_val:
+                    elif '13' in p_val or 'decimo' in p_val or 'natalin' in p_val:
                         filiais[current_code]['metadata']['tipo_processo'] = 'decimo_terceiro'
                     else:
                         filiais[current_code]['metadata']['tipo_processo'] = 'folha'

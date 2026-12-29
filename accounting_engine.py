@@ -150,7 +150,7 @@ def generate_entries(parsed_data, mapping, batch_number="1", entry_date=None, do
         mes_ano = datetime.now().strftime("%b/%y").upper()
         mes_digits = datetime.now().strftime("%m")
         
-    # Determinar tipo de processo (folha, rescisao, ferias)
+    # Determinar tipo de processo (folha, rescisao, ferias, decimo_terceiro)
     if not process_type:
         process_type = meta.get('tipo_processo', 'folha')
     proc_clean = str(process_type).lower().strip()
@@ -158,17 +158,21 @@ def generate_entries(parsed_data, mapping, batch_number="1", entry_date=None, do
     if 'rescis' in proc_clean:
         hist_proc_tag = "RESC"
         default_batch_prefix = "RESC"
-    elif 'feria' in proc_clean:
+    elif 'feria' in proc_clean or 'féria' in proc_clean:
         hist_proc_tag = "FERIAS"
         default_batch_prefix = "FER"
+    elif '13' in proc_clean or 'decimo' in proc_clean or 'décimo' in proc_clean:
+        hist_proc_tag = "13SAL"
+        default_batch_prefix = "13SL"
     else:
         hist_proc_tag = "FOLHA"
         default_batch_prefix = "FOLH"
 
     # Default batch and doc number if generic
-    if batch_number in ["1", "", None] or str(batch_number).startswith("FOLH") or str(batch_number).startswith("RESC"):
+    auto_prefixes = ("FOLH", "RESC", "FER", "13SL")
+    if batch_number in ["1", "", None] or any(str(batch_number).startswith(p) for p in auto_prefixes):
         batch_number = f"{default_batch_prefix}{mes_digits}" if mes_digits else default_batch_prefix
-    if doc_number in ["FOLHA", "", None] or str(doc_number).startswith("FOLH") or str(doc_number).startswith("RESC"):
+    if doc_number in ["FOLHA", "", None] or any(str(doc_number).startswith(p) for p in auto_prefixes):
         doc_number = f"{default_batch_prefix}{mes_digits}" if mes_digits else hist_proc_tag
 
     if not entry_date:
@@ -207,9 +211,13 @@ def generate_entries(parsed_data, mapping, batch_number="1", entry_date=None, do
             continue
             
         ev_map = mapping.get(code, {})
-        debit_acc = ev_map.get('debit_account', '').strip()
-        credit_acc = ev_map.get('credit_account', '').strip()
-        cc = ev_map.get('cost_center', '').strip()
+        debit_acc = str(ev_map.get('debit_account', '') or '').strip()
+        credit_acc = str(ev_map.get('credit_account', '') or '').strip()
+        if debit_acc.lower() in ('nan', 'none', 'null'):
+            debit_acc = ''
+        if credit_acc.lower() in ('nan', 'none', 'null'):
+            credit_acc = ''
+        cc = str(ev_map.get('cost_center', '') or '').strip()
         
         # Track unmapped events
         if not debit_acc or not credit_acc:

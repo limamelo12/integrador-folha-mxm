@@ -13,49 +13,49 @@
     },
     "020": {
         "description": "Periculosidade",
-        "debit_account": "nan",
+        "debit_account": "",
         "credit_account": "2140100011",
         "cost_center": "3FAB"
     },
     "066": {
         "description": "DSR S/Hora Extra",
-        "debit_account": "nan",
+        "debit_account": "",
         "credit_account": "2140100011",
         "cost_center": "3FAB"
     },
     "068": {
         "description": "Hora Extra 50%",
-        "debit_account": "nan",
+        "debit_account": "",
         "credit_account": "2140100011",
         "cost_center": "3FAB"
     },
     "069": {
         "description": "Hora Extra 100%",
-        "debit_account": "nan",
+        "debit_account": "",
         "credit_account": "2140100011",
         "cost_center": "3FAB"
     },
     "100": {
         "description": "Biênio 3%",
-        "debit_account": "nan",
+        "debit_account": "",
         "credit_account": "2140100011",
         "cost_center": "3FAB"
     },
     "109": {
         "description": "ADICIONAL NOTURNO",
-        "debit_account": "nan",
+        "debit_account": "",
         "credit_account": "2140100011",
         "cost_center": "3FAB"
     },
     "113": {
         "description": "DSR Sobre Adicional Noturno",
-        "debit_account": "nan",
+        "debit_account": "",
         "credit_account": "2140100011",
         "cost_center": "3FAB"
     },
     "117": {
         "description": "Bonificacao Por Servicos Prestados",
-        "debit_account": "nan",
+        "debit_account": "",
         "credit_account": "2140100011",
         "cost_center": "3FAB"
     },
