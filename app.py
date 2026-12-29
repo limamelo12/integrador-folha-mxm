@@ -1273,7 +1273,7 @@ with st.sidebar:
     
     if st.session_state.current_page == "home":
         st.markdown("**Sobre o Portal:**\n"
-                    "Ambiente unificado de automações da **Equipe Contábil Monte Carlo**, integrando relatórios do Alterdata diretamente ao layout do ERP MXM.")
+                    "Ambiente unificado de automações da **Equipe Contábil Monte Carlo**, integrando relatórios diretamente ao layout do ERP MXM.")
         st.markdown("---")
         st.markdown(f"""
         <div style='text-align: center; color: #64748b; font-size: 0.78rem; margin-top: 15px;'>
